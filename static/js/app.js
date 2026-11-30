@@ -3344,31 +3344,32 @@ document.getElementById("view-root")?.addEventListener("click", e => {
   }
 });
 
-let quoteState = { search: "", status: "", customer: "", owner: "" };
+let quoteState = { search: "", status: "", customer: "", owner: "", page: 1 };
 
 async function renderQuotes() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading quotes…</div>`;
-  const rows = await api("/api/quotes");
-  const sm = await loadScreenSummary();
-  let filtered = rows;
-  if (quoteState.search) {
-    const q = quoteState.search.toLowerCase();
-    filtered = filtered.filter(r =>
-      r.quote_number.toLowerCase().includes(q) ||
-      (r.customer_name || "").toLowerCase().includes(q) ||
-      (r.description || "").toLowerCase().includes(q)
-    );
-  }
-  if (quoteState.status) filtered = filtered.filter(r => r.status === quoteState.status);
-  if (quoteState.customer) filtered = filtered.filter(r => r.customer_name === quoteState.customer);
-  if (quoteState.owner) filtered = filtered.filter(r => r.owner === quoteState.owner);
+  quoteState.page = Math.max(1, quoteState.page || 1);
+
+  const params = new URLSearchParams();
+  params.set("page", quoteState.page);
+  params.set("limit", PAGE_SIZE);
+  if (quoteState.search) params.set("q", quoteState.search);
+  if (quoteState.status) params.set("status", quoteState.status);
+  if (quoteState.customer) params.set("customer", quoteState.customer);
+  if (quoteState.owner) params.set("owner", quoteState.owner);
+
+  const [res, sm] = await Promise.all([
+    api("/api/quotes?" + params.toString()),
+    loadScreenSummary(),
+  ]);
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const statusOptions = ["Draft", "Sent", "On Hold", "Won", "Lost", "Expired", "Cancelled"];
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
-  const ownerOptions = [...new Set(rows.map(r => r.owner).filter(Boolean))].sort();
+  const ownerOptions = res.owners || [...new Set(rows.map(r => r.owner).filter(Boolean))].sort();
 
   root.innerHTML = quotesSummaryHtml(sm) + `
     <div class="readonly-note">Quote numbers are assigned automatically and sequentially (e.g. <b>TMQ-3000</b>, then <b>TMQ-3001</b>...).
@@ -3392,7 +3393,7 @@ async function renderQuotes() {
       </div>
       ${canWrite("quotes") ? `<button class="btn" id="quote-new">+ New Quote</button>` : ""}
     </div>
-    <div class="hint">${filtered.length.toLocaleString()} quote${filtered.length === 1 ? "" : "s"}</div>
+    <div class="hint">${total.toLocaleString()} quote${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr>
         <th>Quote Number</th>
@@ -3405,7 +3406,7 @@ async function renderQuotes() {
         <th></th>
       </tr></thead>
       <tbody>
-        ${filtered.length ? filtered.map(r => `
+        ${rows.length ? rows.map(r => `
           <tr>
             <td><b>${esc(r.quote_number)}</b>${sharepointLink(r.sharepoint_url)}</td>
             <td>${esc(r.customer_name || "—")}</td>
@@ -3425,12 +3426,41 @@ async function renderQuotes() {
           </tr>`).join("") : `<tr><td colspan="8"><div class="empty-state">No quotes yet. ${canWrite("quotes") ? "Create the first one above." : ""}</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(quoteState.page, totalPages, "quote-page")}
   `;
-
-  document.getElementById("quote-search").addEventListener("input", debounce(e => { quoteState.search = e.target.value; debouncedSearchRerender(e.target, renderQuotes); }, 500));
-  document.getElementById("quote-status-filter").addEventListener("change", e => { quoteState.status = e.target.value; renderQuotes(); });
-  document.getElementById("quote-customer-filter").addEventListener("change", e => { quoteState.customer = e.target.value; renderQuotes(); });
-  document.getElementById("quote-owner-filter").addEventListener("change", e => { quoteState.owner = e.target.value; renderQuotes(); });
+  
+  document.getElementById("quote-search").addEventListener("input", debounce(e => {
+    quoteState.search = e.target.value;
+    quoteState.page = 1;
+    debouncedSearchRerender(e.target, renderQuotes);
+  }, 500));
+  document.getElementById("quote-status-filter").addEventListener("change", e => {
+    quoteState.status = e.target.value;
+    quoteState.page = 1;
+    renderQuotes();
+  });
+  document.getElementById("quote-customer-filter").addEventListener("change", e => {
+    quoteState.customer = e.target.value;
+    quoteState.page = 1;
+    renderQuotes();
+  });
+  document.getElementById("quote-owner-filter").addEventListener("change", e => {
+    quoteState.owner = e.target.value;
+    quoteState.page = 1;
+    renderQuotes();
+  });
+  document.getElementById("quote-page-prev")?.addEventListener("click", () => {
+    if (quoteState.page > 1) {
+      quoteState.page -= 1;
+      renderQuotes();
+    }
+  });
+  document.getElementById("quote-page-next")?.addEventListener("click", () => {
+    if (quoteState.page < totalPages) {
+      quoteState.page += 1;
+      renderQuotes();
+    }
+  });
   document.getElementById("quote-new")?.addEventListener("click", () => openQuoteWizard());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     openQuoteForm(rows.find(r => String(r.quote_id) === b.dataset.edit));

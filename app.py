@@ -1283,17 +1283,73 @@ def is_past_validity(valid_until, status):
 @login_required
 def list_quotes():
     db = get_db()
-    rows = globals.query_db(db,
-        """SELECT q.*, c.customer_name, wo.job_number AS linked_job_number FROM quotes q
-           LEFT JOIN customers c ON c.customer_id = q.customer_id
-           LEFT JOIN works_orders wo ON wo.works_order_id = q.works_order_id
-           ORDER BY q.quote_id DESC""", one=False
-    )
-    # Highest quote number at the top (TMQ-3001 above TMQ-3000).
-    rows = sorted(rows, key=lambda r: number_sort_key(r["quote_number"]), reverse=True)
+    q_search = request.args.get("q", "").strip()
+    status = request.args.get("status", "").strip()
+    customer = request.args.get("customer", "").strip()
+    owner = request.args.get("owner", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(q.quote_number LIKE ? OR q.description LIKE ? OR c.customer_name LIKE ? OR q.owner LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like, like])
+    if status:
+        where_clauses.append("q.status = ?")
+        params.append(status)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if owner:
+        where_clauses.append("q.owner = ?")
+        params.append(owner)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt FROM quotes q
+                LEFT JOIN customers c ON c.customer_id = q.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT q.*, c.customer_name, wo.job_number AS linked_job_number
+                FROM quotes q
+                LEFT JOIN customers c ON c.customer_id = q.customer_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = q.works_order_id
+                {where_sql}
+                ORDER BY q.quote_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+    else:
+        rows = globals.query_db(db,
+            f"""SELECT q.*, c.customer_name, wo.job_number AS linked_job_number
+                FROM quotes q
+                LEFT JOIN customers c ON c.customer_id = q.customer_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = q.works_order_id
+                {where_sql}
+                ORDER BY q.quote_id DESC""",
+            tuple(params), one=False,)
+        # Highest quote number at the top (TMQ-3001 above TMQ-3000).
+        rows = sorted(rows, key=lambda r: number_sort_key(r["quote_number"]), reverse=True)
+        total = len(rows)
+
     quotes = rows_to_list(rows)
     for q in quotes:
         q["is_past_validity"] = is_past_validity(q.get("valid_until"), q.get("status"))
+
+    if limit and limit > 0:
+        owner_rows = globals.query_db(db,
+            "SELECT DISTINCT owner FROM quotes WHERE COALESCE(owner,'') != '' ORDER BY 1",
+            one=False,)
+        owners = [r["owner"] for r in owner_rows if r["owner"]]
+        return jsonify({"rows": quotes, "total": total, "page": page, "limit": limit, "owners": owners})
     return jsonify(quotes)
 
 
@@ -2334,12 +2390,23 @@ def update_enquiry_weights():
 
 def enquiry_alerts(db):
     out = []
-    for e in enquiry_rows(db, "WHERE e.stage IN (%s)" % ",".join("?" for _ in ENQUIRY_OPEN_STAGES), ENQUIRY_OPEN_STAGES):
+    open_stages = tuple(ENQUIRY_OPEN_STAGES)
+    where = (
+        f"WHERE e.stage IN ({','.join('?' for _ in open_stages)}) "
+        "AND COALESCE(e.next_follow_up,'') != '' AND substr(e.next_follow_up, 1, 10) < ?"
+    )
+    for e in enquiry_rows(db, where, open_stages + (date.today().isoformat(),)):
         if e["follow_up_state"] == "overdue":
             msg = f"Follow-up was due {e['next_follow_up'][:10]} - chase or re-date it."
-            out.append({"level": "amber", "type": "Enquiry Follow-up", "job_number": e["enquiry_number"],
-                        "job_name": e["display_name"] or "", "message": msg, "enquiry_id": e["enquiry_id"],
-                        "alert_key": alert_key(e["enquiry_number"], "Enquiry Follow-up", msg)})
+            out.append({
+                "level": "amber",
+                "type": "Enquiry Follow-up",
+                "job_number": e["enquiry_number"],
+                "job_name": e["display_name"] or "",
+                "message": msg,
+                "enquiry_id": e["enquiry_id"],
+                "alert_key": alert_key(e["enquiry_number"], "Enquiry Follow-up", msg),
+            })
     return out
 
 
@@ -4123,7 +4190,13 @@ def compute_all_alerts(db, jobs=None, include_accepted=False):
     redo that work. Jobs that are already Completed, Closed or Cancelled are
     left out - there is nothing left to do about them."""
     if jobs is None:
-        jobs = load_all_jobs_with_metrics(db)
+        finished_ph = ",".join("?" for _ in FINISHED_JOB_STATUSES)
+        active_rows = globals.query_db(db,
+            f"""SELECT wo.*, c.customer_name FROM works_orders wo
+                JOIN customers c ON c.customer_id = wo.customer_id
+                WHERE {PLACEHOLDER_JOB_SQL} AND wo.status NOT IN ({finished_ph})""",
+            tuple(FINISHED_JOB_STATUSES), one=False,)
+        jobs = load_all_jobs_with_metrics(db, rows=active_rows)
 
     accepted = {r["alert_key"] for r in globals.query_db(db, "SELECT alert_key FROM alert_acceptances", one=False)}
 
@@ -4220,55 +4293,88 @@ def get_alerts():
 
 def load_all_jobs_with_metrics(db, rows=None):
     """Computes financial metrics and alerts for a list of Works Orders (or
-    all non-placeholder Works Orders if `rows` is None) in 6 bulk queries
-    instead of 6 queries per job."""
+    all non-placeholder Works Orders if `rows` is None) in bulk queries
+    instead of querying per job."""
     if rows is None:
         rows = globals.query_db(db,
             f"""SELECT wo.*, c.customer_name FROM works_orders wo
-                JOIN customers c ON c.customer_id = wo.customer_id WHERE {PLACEHOLDER_JOB_SQL}""", one=False)
+                JOIN customers c ON c.customer_id = wo.customer_id WHERE {PLACEHOLDER_JOB_SQL}""",
+            one=False,)
     if not rows:
         return []
+
+    # When a subset of jobs is passed in (e.g. Deliveries Due), filter child
+    # tables by works_order_id IN (...) so Turso uses indexes instead of
+    # scanning all historical rows across the entire database.
+    wo_ids = sorted({wo["works_order_id"] for wo in rows if wo.get("works_order_id")})
+    if len(wo_ids) <= 500:
+        ph = ",".join("?" for _ in wo_ids)
+        id_params = tuple(wo_ids)
+        wo_filter = f"AND works_order_id IN ({ph})"
+        wo_where = f"WHERE works_order_id IN ({ph})"
+        sa_filter = f"WHERE sa.works_order_id IN ({ph})"
+        po_filter = f"AND po.works_order_id IN ({ph})"
+    else:
+        id_params = ()
+        wo_filter = ""
+        wo_where = ""
+        sa_filter = "WHERE sa.works_order_id IS NOT NULL"
+        po_filter = ""
+
+    # Preload contract_code_targets once instead of calling get_margin_target() per row
+    target_map = {
+        r["contract_code"].upper(): r["target_pct"]
+        for r in globals.query_db(db, "SELECT contract_code, target_pct FROM contract_code_targets", one=False)
+        if r.get("contract_code")
+    }
+    default_target = target_map.get("DEFAULT", 35.0)
 
     rev_map = {
         r["works_order_id"]: r["total"]
         for r in globals.query_db(db,
-            "SELECT works_order_id, COALESCE(SUM(invoice_amount),0) AS total "
-            "FROM customer_invoices WHERE status != 'Cancelled' GROUP BY works_order_id", one=False)
+            f"SELECT works_order_id, COALESCE(SUM(invoice_amount),0) AS total "
+            f"FROM customer_invoices WHERE status != 'Cancelled' {wo_filter} GROUP BY works_order_id",
+            id_params, one=False,)
     }
     sup_map = {
         r["works_order_id"]: r["total"]
         for r in globals.query_db(db,
-            "SELECT works_order_id, COALESCE(SUM(invoice_amount),0) AS total "
-            "FROM supplier_invoices WHERE status != 'Cancelled' GROUP BY works_order_id", one=False)
+            f"SELECT works_order_id, COALESCE(SUM(invoice_amount),0) AS total "
+            f"FROM supplier_invoices WHERE status != 'Cancelled' {wo_filter} GROUP BY works_order_id",
+            id_params, one=False,)
     }
     lab_map = {
         r["works_order_id"]: r["total"]
         for r in globals.query_db(db,
-            "SELECT works_order_id, COALESCE(SUM(labour_cost),0) AS total "
-            "FROM labour_entries GROUP BY works_order_id", one=False)
+            f"SELECT works_order_id, COALESCE(SUM(labour_cost),0) AS total "
+            f"FROM labour_entries {wo_where} GROUP BY works_order_id",
+            id_params, one=False,)
     }
     po_map = {
         r["works_order_id"]: r["total"]
         for r in globals.query_db(db,
-            "SELECT works_order_id, COALESCE(SUM(po_value),0) AS total "
-            "FROM purchase_orders WHERE status != 'Cancelled' AND is_historic=0 GROUP BY works_order_id", one=False)
+            f"SELECT works_order_id, COALESCE(SUM(po_value),0) AS total "
+            f"FROM purchase_orders WHERE status != 'Cancelled' AND is_historic=0 {wo_filter} GROUP BY works_order_id",
+            id_params, one=False,)
     }
     sto_map = {
         r["works_order_id"]: r["total"]
         for r in globals.query_db(db,
-            """SELECT sa.works_order_id, COALESCE(SUM(sa.quantity * si.purchase_cost), 0) AS total
-               FROM stock_allocations sa JOIN stock_items si ON si.stock_item_id = sa.stock_item_id
-               WHERE sa.works_order_id IS NOT NULL GROUP BY sa.works_order_id""", one=False)
+            f"""SELECT sa.works_order_id, COALESCE(SUM(sa.quantity * si.purchase_cost), 0) AS total
+                FROM stock_allocations sa JOIN stock_items si ON si.stock_item_id = sa.stock_item_id
+                {sa_filter} GROUP BY sa.works_order_id""",
+            id_params, one=False,)
     }
 
     over_invoiced_map = {}
     over_invoiced_rows = globals.query_db(db,
-        """SELECT po.works_order_id, po.po_number, po.po_value, COALESCE(SUM(si.invoice_amount),0) AS invoiced
-           FROM purchase_orders po
-           LEFT JOIN supplier_invoices si ON si.purchase_order_id = po.purchase_order_id AND si.status != 'Cancelled'
-           WHERE po.status != 'Cancelled' AND po.is_historic = 0
-           GROUP BY po.purchase_order_id
-           HAVING invoiced > po.po_value""", one=False)
+        f"""SELECT po.works_order_id, po.po_number, po.po_value, COALESCE(SUM(si.invoice_amount),0) AS invoiced
+            FROM purchase_orders po
+            LEFT JOIN supplier_invoices si ON si.purchase_order_id = po.purchase_order_id AND si.status != 'Cancelled'
+            WHERE po.status != 'Cancelled' AND po.is_historic = 0 {po_filter}
+            GROUP BY po.purchase_order_id
+            HAVING invoiced > po.po_value""",
+        id_params, one=False,)
     for po in over_invoiced_rows:
         over_invoiced_map.setdefault(po["works_order_id"], []).append(po)
 
@@ -4289,11 +4395,12 @@ def load_all_jobs_with_metrics(db, rows=None):
         margin_pct = (profit / revenue * 100) if revenue else 0.0
         forecast_margin_pct = (forecast_profit / revenue * 100) if revenue else 0.0
 
-        margin_target = get_margin_target(db, wo["contract_code"] if "contract_code" in wo else None)
+        raw_code = (wo.get("contract_code") or "").strip().upper()
+        margin_target = target_map.get(raw_code, default_target)
 
         alerts = []
         if actual_cost > wo["budget_cost"] and wo["budget_cost"] > 0:
-            is_estimated = bool(wo["budget_is_estimated"]) if "budget_is_estimated" in wo else False
+            is_estimated = bool(wo.get("budget_is_estimated"))
             if is_estimated:
                 alerts.append({
                     "level": "amber", "type": "Cost Above Estimated Target",
@@ -4830,14 +4937,28 @@ def build_quote_followup(db, args):
     customer = args.get("customer", "").strip()
     owner = args.get("owner", "").strip()
     year = args.get("year", "").strip()
-    raw = globals.query_db(db, """SELECT q.*, c.customer_name FROM quotes q LEFT JOIN customers c ON c.customer_id = q.customer_id""", one=False)
+
+    where_clauses = []
+    params = []
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if owner:
+        where_clauses.append("q.owner = ?")
+        params.append(owner)
+    if year:
+        where_clauses.append("substr(q.quote_date, 1, 4) = ?")
+        params.append(year)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    rows = globals.query_db(db,
+        f"""SELECT q.quote_id, q.quote_number, q.description, q.owner, q.quote_date,
+                   q.status, q.estimated_value, c.customer_name
+            FROM quotes q
+            LEFT JOIN customers c ON c.customer_id = q.customer_id
+            {where_sql}""",
+        tuple(params), one=False,)
     today = date.today()
-    rows = []
-    for r in raw:
-        if customer and (r["customer_name"] or "") != customer: continue
-        if owner and (r["owner"] or "") != owner: continue
-        if year and (r["quote_date"] or "")[:4] != year: continue
-        rows.append(r)
 
     def new_bucket():
         return {"won": 0, "lost": 0, "won_value": 0.0, "decided_value": 0.0, "open": 0, "open_value": 0.0}
@@ -4873,6 +4994,17 @@ def build_quote_followup(db, args):
     chase.sort(key=lambda x: -x["days_waiting"])
     t = finish("All", total)
     cust_rows = sorted((finish(k, v) for k, v in by_cust.items()), key=lambda x: -(x["open_value"] + x["won_value"]))
+
+    cust_rows_dd = globals.query_db(db,
+        "SELECT DISTINCT c.customer_name FROM quotes q JOIN customers c ON c.customer_id = q.customer_id ORDER BY 1",
+        one=False,)
+    owner_rows_dd = globals.query_db(db,
+        "SELECT DISTINCT owner FROM quotes WHERE COALESCE(owner,'') != '' ORDER BY 1",
+        one=False,)
+    year_rows_dd = globals.query_db(db,
+        "SELECT DISTINCT substr(quote_date, 1, 4) AS yr FROM quotes WHERE COALESCE(quote_date,'') != '' ORDER BY 1 DESC",
+        one=False,)
+
     return {
         "totals": {"open": t["open"], "open_value": t["open_value"], "chase": len(chase),
                    "chase_value": round(sum(x["value"] for x in chase), 2), "won": t["won"], "lost": t["lost"],
@@ -4881,9 +5013,9 @@ def build_quote_followup(db, args):
         "by_owner": sorted((finish(k, v) for k, v in by_owner.items()), key=lambda x: -(x["won"] + x["lost"] + x["open"])),
         "by_customer": cust_rows[:25],
         "by_month": [finish(k, by_month[k]) for k in sorted(by_month, reverse=True)[:24]],
-        "customers": sorted({r["customer_name"] for r in raw if r["customer_name"]}),
-        "owners": sorted({r["owner"] for r in raw if r["owner"]}),
-        "years": sorted({(r["quote_date"] or "")[:4] for r in raw if (r["quote_date"] or "")[:4].isdigit()}, reverse=True),
+        "customers": [r["customer_name"] for r in cust_rows_dd if r["customer_name"]],
+        "owners": [r["owner"] for r in owner_rows_dd if r["owner"]],
+        "years": [r["yr"] for r in year_rows_dd if r["yr"] and r["yr"].isdigit()],
     }
 
 
