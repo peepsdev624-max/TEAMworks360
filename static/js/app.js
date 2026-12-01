@@ -979,6 +979,12 @@ const PAGE_SIZE = 50;
 async function renderWorksOrders() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading works orders…</div>`;
+  woState.page = Math.max(1, woState.page || 1);
+
+  const computedSortKeys = new Set(["actual_cost", "forecast_cost", "profit", "margin_pct"]);
+  const hasCostFilter = canSeeJobMoney() && (woState.costFrom !== "" || woState.costTo !== "");
+  const serverPaged = !hasCostFilter && !computedSortKeys.has(woState.sortKey) && !woState.selectAllMatching;
+
   const params = new URLSearchParams();
   if (woState.search) params.set("q", woState.search);
   if (woState.status) params.set("status", woState.status);
@@ -987,44 +993,57 @@ async function renderWorksOrders() {
   if (woState.endYear) params.set("end_year", woState.endYear);
   if (woState.contractCode) params.set("contract_code", woState.contractCode);
   if (woState.location) params.set("location", woState.location);
-  let allRows = await api("/api/works-orders?" + params.toString());
-  const sm = await loadScreenSummary();
-  // Filter option lists come from the full reference dataset (every works
-  // order, not just this page's filtered results), so picking one filter
-  // never shrinks what the other dropdown offers.
+  if (woState.customer) params.set("customer", woState.customer);
+  if (woState.owner) params.set("owner", woState.owner);
+  if (canSeeJobMoney()) {
+    if (woState.valueFrom !== "") params.set("value_from", woState.valueFrom);
+    if (woState.valueTo !== "") params.set("value_to", woState.valueTo);
+  }
+  params.set("sort_key", woState.sortKey);
+  params.set("sort_dir", woState.sortDir);
+  if (serverPaged) {
+    params.set("page", woState.page);
+    params.set("limit", PAGE_SIZE);
+  }
+
+  const [res, sm] = await Promise.all([
+    api("/api/works-orders?" + params.toString()),
+    loadScreenSummary(),
+  ]);
+
+  let allRows = Array.isArray(res) ? res : (res.rows || []);
+  let totalCount = Array.isArray(res) ? allRows.length : (res.total ?? allRows.length);
+
+  if (!serverPaged) {
+    const inRange = (v, from, to) => (from === "" || v >= Number(from)) && (to === "" || v <= Number(to));
+    if (canSeeJobMoney()) {
+      if (woState.valueFrom !== "" || woState.valueTo !== "") allRows = allRows.filter(r => inRange(r.contract_value || 0, woState.valueFrom, woState.valueTo));
+      if (woState.costFrom !== "" || woState.costTo !== "") allRows = allRows.filter(r => inRange(r.actual_cost || 0, woState.costFrom, woState.costTo));
+    }
+    allRows.sort((a, b) => {
+      const av = a[woState.sortKey], bv = b[woState.sortKey];
+      const cmp = typeof av === "number" ? av - bv : String(av ?? "").localeCompare(String(bv ?? ""), undefined, { numeric: true });
+      return cmp * woState.sortDir;
+    });
+    totalCount = allRows.length;
+    if (woState.selectAllMatching) {
+      allRows.forEach(r => woState.selected.add(r.works_order_id));
+      woState.selectAllMatching = false;
+    }
+  }
+
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  woState.page = Math.min(Math.max(1, woState.page), totalPages);
+  const rows = serverPaged ? allRows : allRows.slice((woState.page - 1) * PAGE_SIZE, woState.page * PAGE_SIZE);
+
   const codeOptions = [...new Set((state.ref.works_orders || []).map(w => w.contract_code).filter(Boolean))].sort();
   const locationOptions = state.ref.locations || [];
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
   const ownerOptions = [...new Set((state.ref.works_orders || []).map(w => w.project_manager).filter(Boolean))].sort();
-  // Customer and Owner are filtered client-side, on top of the server-side
-  // status/contract-code/location/search filters above - the full
-  // works_orders reference list doesn't carry live metrics, so these two
-  // couldn't be pushed down to the same SQL query without duplicating the
-  // profitability calculation there too.
-  if (woState.customer) allRows = allRows.filter(r => r.customer_name === woState.customer);
-  if (woState.owner) allRows = allRows.filter(r => (r.project_manager || "") === woState.owner);
-  // Purchase Order Value / Cost ranges (money is never sent to Service Engineers, so these only apply to roles that see it).
-  const inRange = (v, from, to) => (from === "" || v >= Number(from)) && (to === "" || v <= Number(to));
-  if (canSeeJobMoney()) {
-    if (woState.valueFrom !== "" || woState.valueTo !== "") allRows = allRows.filter(r => inRange(r.contract_value || 0, woState.valueFrom, woState.valueTo));
-    if (woState.costFrom !== "" || woState.costTo !== "") allRows = allRows.filter(r => inRange(r.actual_cost || 0, woState.costFrom, woState.costTo));
-  }
   const tierPrices = ["FS - L", "FS - M", "FS - H"].map(c => ({ code: c, t: (state.ref.contract_code_targets || []).find(x => x.contract_code === c) }))
                       .filter(x => x.t && x.t.standard_value != null);
-  allRows.sort((a, b) => {
-    const av = a[woState.sortKey], bv = b[woState.sortKey];
-    const cmp = typeof av === "number" ? av - bv : String(av ?? "").localeCompare(String(bv ?? ""), undefined, { numeric: true });
-    return cmp * woState.sortDir;
-  });
-
-  const totalPages = Math.max(1, Math.ceil(allRows.length / PAGE_SIZE));
-  woState.page = Math.min(Math.max(1, woState.page), totalPages);
-  const rows = allRows.slice((woState.page - 1) * PAGE_SIZE, woState.page * PAGE_SIZE);
-
   const statusOptions = ["Draft", "Open", "In Progress", "On Hold", "Completed", "Closed", "Cancelled"];
 
-  // Ticked jobs only make sense for the list they were ticked in: change a filter or the
-  // search and the ticks are cleared, so a hidden job can never be changed by accident.
   const sig = JSON.stringify([woState.search, woState.status, woState.dueMonth, woState.late, woState.endYear,
                               woState.contractCode, woState.location, woState.customer, woState.owner,
                               woState.valueFrom, woState.valueTo, woState.costFrom, woState.costTo]);
@@ -1073,11 +1092,11 @@ async function renderWorksOrders() {
       ${(woState.valueFrom !== "" || woState.valueTo !== "" || woState.costFrom !== "" || woState.costTo !== "") ? `<a href="#" id="wo-clear-ranges">clear</a>` : ""}
       ${tierPrices.length ? `<span class="hint" style="margin:0 0 0 8px;">Quick pick (FS jobs):</span>${tierPrices.map(x => `<a href="#" class="wo-tier" data-code="${esc(x.code)}" data-v="${x.t.standard_value}">${esc(x.code)} price £${Number(x.t.standard_value).toFixed(2)}</a>`).join(" · ")}` : ""}
     </div></div>` : ""}
-    <div class="hint">${allRows.length.toLocaleString()} works order${allRows.length === 1 ? "" : "s"}${woState.dueMonth ? ` · due in ${esc(woState.dueMonthLabel)} <a href="#" id="wo-clear-due-month">clear</a>` : ""}${woState.late ? ` · late (End Date passed) <a href="#" id="wo-clear-late">clear</a>` : ""}${woState.endYear ? ` · End Date in ${esc(woState.endYear)} <a href="#" id="wo-clear-endyear">clear</a>` : ""}${woState.contractCode ? ` · ${esc(contractCodeInfo(woState.contractCode).display)}` : ""}${woState.location ? ` · ${esc(woState.location)}` : ""}${woState.customer ? ` · ${esc(woState.customer)}` : ""}${woState.owner ? ` · ${esc(woState.owner)}` : ""}</div>
+    <div class="hint">${totalCount.toLocaleString()} works order${totalCount === 1 ? "" : "s"}${woState.dueMonth ? ` · due in ${esc(woState.dueMonthLabel)} <a href="#" id="wo-clear-due-month">clear</a>` : ""}${woState.late ? ` · late (End Date passed) <a href="#" id="wo-clear-late">clear</a>` : ""}${woState.endYear ? ` · End Date in ${esc(woState.endYear)} <a href="#" id="wo-clear-endyear">clear</a>` : ""}${woState.contractCode ? ` · ${esc(contractCodeInfo(woState.contractCode).display)}` : ""}${woState.location ? ` · ${esc(woState.location)}` : ""}${woState.customer ? ` · ${esc(woState.customer)}` : ""}${woState.owner ? ` · ${esc(woState.owner)}` : ""}</div>
     ${canBulk ? `
     <div class="bulk-bar" id="wo-bulk-bar">
       <span><b id="wo-sel-count">${nSel.toLocaleString()}</b> selected</span>
-      ${allRows.length > rows.length && nSel < allRows.length ? `<a href="#" id="wo-sel-all">Select all ${allRows.length.toLocaleString()} matching these filters</a>` : ""}
+      ${totalCount > rows.length && nSel < totalCount ? `<a href="#" id="wo-sel-all">Select all ${totalCount.toLocaleString()} matching these filters</a>` : ""}
       ${nSel ? `<a href="#" id="wo-sel-none">Clear selection</a>` : ""}
       <span class="bulk-spacer"></span>
       <label for="wo-bulk-status">Change status to</label>
@@ -1138,12 +1157,42 @@ async function renderWorksOrders() {
     ${renderPager(woState.page, totalPages, "wo-page")}
   `;
 
-  document.getElementById("wo-search").addEventListener("input", debounce(e => { woState.search = e.target.value; woState.page = 1; debouncedSearchRerender(e.target, renderWorksOrders); }, 500));
-  document.getElementById("wo-status-filter").addEventListener("change", e => { woState.status = e.target.value; woState.page = 1; renderWorksOrders(); });
-  document.getElementById("wo-code-filter").addEventListener("change", e => { woState.contractCode = e.target.value; woState.page = 1; renderWorksOrders(); });
-  document.getElementById("wo-location-filter").addEventListener("change", e => { woState.location = e.target.value; woState.page = 1; renderWorksOrders(); });
-  document.getElementById("wo-customer-filter").addEventListener("change", e => { woState.customer = e.target.value; woState.page = 1; renderWorksOrders(); });
-  document.getElementById("wo-owner-filter").addEventListener("change", e => { woState.owner = e.target.value; woState.page = 1; renderWorksOrders(); });
+  document.getElementById("wo-search").addEventListener("input", debounce(e => {
+    woState.search = e.target.value;
+    woState.page = 1;
+    debouncedSearchRerender(e.target, renderWorksOrders);
+  }, 500));
+
+  document.getElementById("wo-status-filter").addEventListener("change", e => {
+    woState.status = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
+  document.getElementById("wo-code-filter").addEventListener("change", e => {
+    woState.contractCode = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
+  document.getElementById("wo-location-filter").addEventListener("change", e => {
+    woState.location = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
+  document.getElementById("wo-customer-filter").addEventListener("change", e => {
+    woState.customer = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
+  document.getElementById("wo-owner-filter").addEventListener("change", e => {
+    woState.owner = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
   document.getElementById("wo-clear-endyear")?.addEventListener("click", e => {
     e.preventDefault();
     woState.endYear = "";
@@ -1151,6 +1200,7 @@ async function renderWorksOrders() {
     woState.page = 1;
     renderWorksOrders();
   });
+
   document.getElementById("wo-clear-late")?.addEventListener("click", e => {
     e.preventDefault();
     woState.late = false;
@@ -1158,6 +1208,7 @@ async function renderWorksOrders() {
     woState.page = 1;
     renderWorksOrders();
   });
+
   document.getElementById("wo-clear-due-month")?.addEventListener("click", e => {
     e.preventDefault();
     woState.dueMonth = "";
@@ -1165,26 +1216,33 @@ async function renderWorksOrders() {
     woState.page = 1;
     renderWorksOrders();
   });
+
   document.getElementById("wo-new")?.addEventListener("click", () => openWorksOrderForm());
+
   root.querySelectorAll(".wo-tick").forEach(cb => cb.addEventListener("change", () => {
     const id = Number(cb.dataset.id);
     if (cb.checked) woState.selected.add(id); else woState.selected.delete(id);
     renderWorksOrders();
   }));
+
   document.getElementById("wo-tick-page")?.addEventListener("change", e => {
     pageIds.forEach(id => e.target.checked ? woState.selected.add(id) : woState.selected.delete(id));
     renderWorksOrders();
   });
+
   document.getElementById("wo-sel-all")?.addEventListener("click", e => {
     e.preventDefault();
-    allRows.forEach(r => woState.selected.add(r.works_order_id));
+    if (serverPaged) woState.selectAllMatching = true;
+    else allRows.forEach(r => woState.selected.add(r.works_order_id));
     renderWorksOrders();
   });
+
   document.getElementById("wo-sel-none")?.addEventListener("click", e => {
     e.preventDefault();
     woState.selected = new Set();
     renderWorksOrders();
   });
+
   document.getElementById("wo-bulk-apply")?.addEventListener("click", async () => {
     const status = document.getElementById("wo-bulk-status").value;
     const ids = [...woState.selected];
@@ -1200,12 +1258,13 @@ async function renderWorksOrders() {
       renderWorksOrders();
     } catch (err) { alert(err.message); }
   });
+
   document.getElementById("wo-bulk-code-apply")?.addEventListener("click", async () => {
     const code = document.getElementById("wo-bulk-code").value;
     const ids = [...woState.selected];
     if (!ids.length) { alert("Tick the jobs you want to change first."); return; }
     if (!code) { alert("Choose the contract code to change them to."); return; }
-    const was = [...new Set(allRows.filter(r => woState.selected.has(r.works_order_id)).map(r => r.contract_code || "(none)"))].join(", ");
+    const was = [...new Set(allRows.filter(r => woState.selected.has(r.works_order_id)).map(r => r.contract_code || "(none)"))].join(", ") || "their current code";
     if (!confirm(`Change ${ids.length.toLocaleString()} job${ids.length === 1 ? "" : "s"} from ${was} to ${code}?\n\nA backup is taken first. Each change is recorded in the job's History. Jobs with no customer PO get the fixed yearly one for their site, where it has been set.`)) return;
     try {
       const res = await api("/api/works-orders/bulk-contract-code", { method: "POST", body: { ids, contract_code: code } });
@@ -1218,18 +1277,40 @@ async function renderWorksOrders() {
       renderWorksOrders();
     } catch (err) { alert(err.message); }
   });
-  const rangeBind = (id, key) => document.getElementById(id)?.addEventListener("change", e => { woState[key] = e.target.value; woState.page = 1; renderWorksOrders(); });
-  rangeBind("wo-vfrom", "valueFrom"); rangeBind("wo-vto", "valueTo"); rangeBind("wo-cfrom", "costFrom"); rangeBind("wo-cto", "costTo");
-  document.getElementById("wo-clear-ranges")?.addEventListener("click", e => {
-    e.preventDefault(); woState.valueFrom = woState.valueTo = woState.costFrom = woState.costTo = ""; woState.page = 1; renderWorksOrders();
+
+  const rangeBind = (id, key) => document.getElementById(id)?.addEventListener("change", e => {
+    woState[key] = e.target.value;
+    woState.page = 1;
+    renderWorksOrders();
   });
+  rangeBind("wo-vfrom", "valueFrom");
+  rangeBind("wo-vto", "valueTo");
+  rangeBind("wo-cfrom", "costFrom");
+  rangeBind("wo-cto", "costTo");
+
+  document.getElementById("wo-clear-ranges")?.addEventListener("click", e => {
+    e.preventDefault();
+    woState.valueFrom = woState.valueTo = woState.costFrom = woState.costTo = "";
+    woState.page = 1;
+    renderWorksOrders();
+  });
+
   root.querySelectorAll("a.wo-tier").forEach(a => a.addEventListener("click", e => {
     e.preventDefault();
     const v = Number(a.dataset.v);
-    woState.contractCode = "FS"; woState.valueFrom = String(Math.round((v - 0.5) * 100) / 100); woState.valueTo = String(Math.round((v + 0.5) * 100) / 100);
-    woState.costFrom = woState.costTo = ""; woState.page = 1; renderWorksOrders();
+    woState.contractCode = "FS";
+    woState.valueFrom = String(Math.round((v - 0.5) * 100) / 100);
+    woState.valueTo = String(Math.round((v + 0.5) * 100) / 100);
+    woState.costFrom = woState.costTo = "";
+    woState.page = 1;
+    renderWorksOrders();
   }));
-  wirePager("wo-page", woState.page, totalPages, p => { woState.page = p; renderWorksOrders(); });
+
+  wirePager("wo-page", woState.page, totalPages, p => {
+    woState.page = p;
+    renderWorksOrders();
+  });
+
   root.querySelectorAll("th[data-key]").forEach(th => th.addEventListener("click", () => {
     const key = th.dataset.key;
     woState.sortDir = woState.sortKey === key ? -woState.sortDir : 1;
@@ -1237,16 +1318,24 @@ async function renderWorksOrders() {
     woState.page = 1;
     renderWorksOrders();
   }));
+
   root.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => viewWorksOrder(b.dataset.view)));
+
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
-    const wo = allRows.find(r => String(r.works_order_id) === b.dataset.edit);
+    const wo = rows.find(r => String(r.works_order_id) === b.dataset.edit);
     openWorksOrderForm(wo);
   }));
-  root.querySelectorAll("[data-review]").forEach(b => b.addEventListener("click", e => { e.preventDefault(); openContractReview(Number(b.dataset.review)); }));
+
+  root.querySelectorAll("[data-review]").forEach(b => b.addEventListener("click", e => {
+    e.preventDefault();
+    openContractReview(Number(b.dataset.review));
+  }));
+
   root.querySelectorAll("[data-history]").forEach(b => b.addEventListener("click", () => {
-    const wo = allRows.find(r => String(r.works_order_id) === b.dataset.history);
+    const wo = rows.find(r => String(r.works_order_id) === b.dataset.history);
     showAuditHistory("works_orders", wo.works_order_id, wo.job_number);
   }));
+
   root.querySelectorAll("[data-del]").forEach(b => b.addEventListener("click", () =>
     handleDelete("Delete this works order and all linked POs, invoices and booked hours?", "/api/works-orders/" + b.dataset.del, renderWorksOrders)
   ));
@@ -1463,41 +1552,37 @@ async function viewWorksOrder(id) {
 /* ======================================================================
    PURCHASE ORDERS
    ====================================================================== */
-let poState = { search: "", workOrder: "", supplier: "", raisedBy: "", status: "", customer: "", contractCode: "", history: "live" };
+let poState = { search: "", workOrder: "", supplier: "", raisedBy: "", status: "", customer: "", contractCode: "", history: "live", page: 1 };
 
 async function renderPurchaseOrders() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading purchase orders…</div>`;
-  const allRows = await api("/api/purchase-orders");
-  const sm = await loadScreenSummary();
+  poState.page = Math.max(1, poState.page || 1);
 
-  let rows = allRows;
-  if (poState.search) {
-    const q = poState.search.toLowerCase();
-    rows = rows.filter(r =>
-      r.po_number.toLowerCase().includes(q) ||
-      (r.job_number || "").toLowerCase().includes(q) ||
-      r.supplier_name.toLowerCase().includes(q) ||
-      (r.description || "").toLowerCase().includes(q)
-    );
-  }
-  if (poState.workOrder) rows = rows.filter(r => r.job_number === poState.workOrder);
-  if (poState.supplier) rows = rows.filter(r => r.supplier_name === poState.supplier);
-  if (poState.raisedBy === "__other__") rows = rows.filter(r => r.raised_by && !(state.ref.staff_names || []).includes(r.raised_by));
-  else if (poState.raisedBy) rows = rows.filter(r => (r.raised_by || "") === poState.raisedBy);
-  if (poState.status) rows = rows.filter(r => r.status === poState.status);
-  if (poState.history === "live") rows = rows.filter(r => !r.is_historic);
-  if (poState.history === "historic") rows = rows.filter(r => r.is_historic);
-  if (poState.customer) rows = rows.filter(r => customerNameForJobNumber(r.job_number) === poState.customer);
-  if (poState.contractCode) rows = rows.filter(r => (woRefForJobNumber(r.job_number)?.contract_code || "") === poState.contractCode);
+  const params = new URLSearchParams();
+  params.set("page", poState.page);
+  params.set("limit", PAGE_SIZE);
+  if (poState.search) params.set("q", poState.search);
+  if (poState.workOrder) params.set("job", poState.workOrder);
+  if (poState.supplier) params.set("supplier", poState.supplier);
+  if (poState.raisedBy) params.set("raised_by", poState.raisedBy);
+  if (poState.status) params.set("status", poState.status);
+  if (poState.history) params.set("history", poState.history);
+  if (poState.customer) params.set("customer", poState.customer);
+  if (poState.contractCode) params.set("contract_code", poState.contractCode);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const [res, sm] = await Promise.all([
+    api("/api/purchase-orders?" + params.toString()),
+    loadScreenSummary(),
+  ]);
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
   const supplierOptions = (state.ref.suppliers || []).map(s => s.supplier_name).sort();
-  // Only real people in the list; anything else (initials, combined entries, notes) sits under "Other".
   const staffNames = new Set(state.ref.staff_names || []);
-  const usedNames = [...new Set(allRows.map(r => r.raised_by).filter(Boolean))];
+  const usedNames = res.raised_by_names || [...new Set(rows.map(r => r.raised_by).filter(Boolean))];
   const raisedByOptions = usedNames.filter(n => staffNames.has(n)).sort();
   const hasOtherRaisedBy = usedNames.some(n => !staffNames.has(n));
   state.poRaisedByNames = raisedByOptions;
@@ -1542,7 +1627,7 @@ async function renderPurchaseOrders() {
       </div>
       ${canWrite("purchase_orders") ? `<button class="btn" id="po-new">+ New Purchase Order</button>` : ""}
     </div>
-    <div class="hint">${rows.length.toLocaleString()} purchase order${rows.length === 1 ? "" : "s"}</div>
+    <div class="hint">${total.toLocaleString()} purchase order${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>PO Number</th><th>Works Order</th><th>Supplier</th><th>Ship To</th><th>Description</th><th>Order Date</th><th class="num">PO Value</th><th class="num">Invoiced</th><th>Status</th><th></th></tr></thead>
       <tbody>
@@ -1570,16 +1655,61 @@ async function renderPurchaseOrders() {
           </tr>`).join("") : `<tr><td colspan="10"><div class="empty-state">No purchase orders found.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(poState.page, totalPages, "po-page")}
   `;
 
-  document.getElementById("po-search").addEventListener("input", debounce(e => { poState.search = e.target.value; debouncedSearchRerender(e.target, renderPurchaseOrders); }, 500));
-  document.getElementById("po-wo-filter").addEventListener("change", e => { poState.workOrder = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-supplier-filter").addEventListener("change", e => { poState.supplier = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-raisedby-filter").addEventListener("change", e => { poState.raisedBy = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-history-filter").addEventListener("change", e => { poState.history = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-status-filter").addEventListener("change", e => { poState.status = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-customer-filter").addEventListener("change", e => { poState.customer = e.target.value; renderPurchaseOrders(); });
-  document.getElementById("po-code-filter").addEventListener("change", e => { poState.contractCode = e.target.value; renderPurchaseOrders(); });
+  document.getElementById("po-search").addEventListener("input", debounce(e => {
+    poState.search = e.target.value;
+    poState.page = 1;
+    debouncedSearchRerender(e.target, renderPurchaseOrders);
+  }, 500));
+  document.getElementById("po-wo-filter").addEventListener("change", e => {
+    poState.workOrder = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-supplier-filter").addEventListener("change", e => {
+    poState.supplier = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-raisedby-filter").addEventListener("change", e => {
+    poState.raisedBy = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-history-filter").addEventListener("change", e => {
+    poState.history = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-status-filter").addEventListener("change", e => {
+    poState.status = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-customer-filter").addEventListener("change", e => {
+    poState.customer = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-code-filter").addEventListener("change", e => {
+    poState.contractCode = e.target.value;
+    poState.page = 1;
+    renderPurchaseOrders();
+  });
+  document.getElementById("po-page-prev")?.addEventListener("click", () => {
+    if (poState.page > 1) {
+      poState.page -= 1;
+      renderPurchaseOrders();
+    }
+  });
+  document.getElementById("po-page-next")?.addEventListener("click", () => {
+    if (poState.page < totalPages) {
+      poState.page += 1;
+      renderPurchaseOrders();
+    }
+  });
   document.getElementById("po-new")?.addEventListener("click", () => openPurchaseOrderForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const po = rows.find(r => String(r.purchase_order_id) === b.dataset.edit);
@@ -1597,6 +1727,7 @@ async function renderPurchaseOrders() {
     handleDelete("Delete this purchase order?", "/api/purchase-orders/" + b.dataset.del, renderPurchaseOrders)
   ));
 }
+
 
 let poFormLines = [];
 
@@ -1762,35 +1893,33 @@ function renderPoLinesUI() {
 /* ======================================================================
    GOODS IN
    ====================================================================== */
-let giState = { search: "", workOrder: "", supplier: "", receivedBy: "", customer: "" };
+let giState = { search: "", workOrder: "", supplier: "", receivedBy: "", customer: "", page: 1 };
 
 async function renderGoodsIn() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading goods in…</div>`;
-  const allRows = await api("/api/goods-in");
-  const sm = await loadScreenSummary();
+  giState.page = Math.max(1, giState.page || 1);
 
-  let rows = allRows;
-  if (giState.search) {
-    const q = giState.search.toLowerCase();
-    rows = rows.filter(r =>
-      r.po_number.toLowerCase().includes(q) ||
-      r.job_number.toLowerCase().includes(q) ||
-      r.supplier_name.toLowerCase().includes(q) ||
-      (r.received_by || "").toLowerCase().includes(q) ||
-      (r.comment || "").toLowerCase().includes(q)
-    );
-  }
-  if (giState.workOrder) rows = rows.filter(r => r.job_number === giState.workOrder);
-  if (giState.supplier) rows = rows.filter(r => r.supplier_name === giState.supplier);
-  if (giState.receivedBy) rows = rows.filter(r => (r.received_by || "") === giState.receivedBy);
-  if (giState.customer) rows = rows.filter(r => customerNameForJobNumber(r.job_number) === giState.customer);
+  const params = new URLSearchParams();
+  params.set("page", giState.page);
+  params.set("limit", PAGE_SIZE);
+  if (giState.search) params.set("q", giState.search);
+  if (giState.workOrder) params.set("job", giState.workOrder);
+  if (giState.supplier) params.set("supplier", giState.supplier);
+  if (giState.receivedBy) params.set("received_by", giState.receivedBy);
+  if (giState.customer) params.set("customer", giState.customer);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const [res, sm] = await Promise.all([
+    api("/api/goods-in?" + params.toString()),
+    loadScreenSummary(),
+  ]);
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
   const supplierOptions = (state.ref.suppliers || []).map(s => s.supplier_name).sort();
-  const receivedByOptions = [...new Set(allRows.map(r => r.received_by).filter(Boolean))].sort();
+  const receivedByOptions = res.received_by_names || [...new Set(rows.map(r => r.received_by).filter(Boolean))].sort();
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
 
   root.innerHTML = goodsInSummaryHtml(sm) + `
@@ -1821,7 +1950,7 @@ async function renderGoodsIn() {
       <input type="text" id="gi-trace-q" placeholder="Trace a batch, serial or heat number…" style="min-width:260px;">
       <button class="btn small secondary" id="gi-trace-go" type="button">Trace</button>
     </div></div>` : ""}
-    <div class="hint">Acknowledge a delivery against a Purchase Order. Open to everyone — whoever's there to sign for it can log it. Every new record needs a goods received document (delivery note, packing slip, or photo) attached for audit. · ${rows.length.toLocaleString()} record${rows.length === 1 ? "" : "s"}</div>
+    <div class="hint">Acknowledge a delivery against a Purchase Order. Open to everyone — whoever's there to sign for it can log it. Every new record needs a goods received document (delivery note, packing slip, or photo) attached for audit. · ${total.toLocaleString()} record${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>PO Number</th><th>Supplier</th><th>Destination</th><th>Date</th><th>Quantity</th><th>Received By</th><th>Batch / heat</th><th>Cert</th><th>Inspection</th><th>Document</th><th>Comment</th><th></th></tr></thead>
       <tbody>
@@ -1845,19 +1974,44 @@ async function renderGoodsIn() {
           </tr>`).join("") : `<tr><td colspan="12"><div class="empty-state">No goods in recorded yet.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(giState.page, totalPages, "gi-page")}
   `;
 
-    const runTrace = async () => {
+  const runTrace = async () => {
     const q = document.getElementById("gi-trace-q").value.trim();
     try { showBatchTrace(q, await api("/api/trace?q=" + encodeURIComponent(q))); } catch (err) { alert(err.message); }
   };
   document.getElementById("gi-trace-go")?.addEventListener("click", runTrace);
   document.getElementById("gi-trace-q")?.addEventListener("keydown", e => { if (e.key === "Enter") runTrace(); });
-  document.getElementById("gi-search").addEventListener("input", debounce(e => { giState.search = e.target.value; debouncedSearchRerender(e.target, renderGoodsIn); }, 500));
-  document.getElementById("gi-wo-filter").addEventListener("change", e => { giState.workOrder = e.target.value; renderGoodsIn(); });
-  document.getElementById("gi-supplier-filter").addEventListener("change", e => { giState.supplier = e.target.value; renderGoodsIn(); });
-  document.getElementById("gi-receivedby-filter").addEventListener("change", e => { giState.receivedBy = e.target.value; renderGoodsIn(); });
-  document.getElementById("gi-customer-filter").addEventListener("change", e => { giState.customer = e.target.value; renderGoodsIn(); });
+  document.getElementById("gi-search").addEventListener("input", debounce(e => {
+    giState.search = e.target.value;
+    giState.page = 1;
+    debouncedSearchRerender(e.target, renderGoodsIn);
+  }, 500));
+  document.getElementById("gi-wo-filter").addEventListener("change", e => {
+    giState.workOrder = e.target.value;
+    giState.page = 1;
+    renderGoodsIn();
+  });
+  document.getElementById("gi-supplier-filter").addEventListener("change", e => {
+    giState.supplier = e.target.value;
+    giState.page = 1;
+    renderGoodsIn();
+  });
+  document.getElementById("gi-receivedby-filter").addEventListener("change", e => {
+    giState.receivedBy = e.target.value;
+    giState.page = 1;
+    renderGoodsIn();
+  });
+  document.getElementById("gi-customer-filter").addEventListener("change", e => {
+    giState.customer = e.target.value;
+    giState.page = 1;
+    renderGoodsIn();
+  });
+  wirePager("gi-page", giState.page, totalPages, p => {
+    giState.page = p;
+    renderGoodsIn();
+  });
   document.getElementById("gi-new").addEventListener("click", () => openGoodsInForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const gi = rows.find(r => String(r.goods_in_id) === b.dataset.edit);
@@ -2078,36 +2232,34 @@ function wireFileDropZone(zoneId, inputId) {
 /* ======================================================================
    DESPATCH NOTES
    ====================================================================== */
-let dnState = { search: "", workOrder: "", customer: "", despatchedBy: "", status: "", contractCode: "" };
+let dnState = { search: "", workOrder: "", customer: "", despatchedBy: "", status: "", contractCode: "", page: 1 };
 
 async function renderDespatchNotes() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading despatch notes…</div>`;
-  const allRows = await api("/api/despatch-notes");
-  const sm = await loadScreenSummary();
+  dnState.page = Math.max(1, dnState.page || 1);
 
-  let rows = allRows;
-  if (dnState.search) {
-    const q = dnState.search.toLowerCase();
-    rows = rows.filter(r =>
-      r.despatch_number.toLowerCase().includes(q) ||
-      r.job_number.toLowerCase().includes(q) ||
-      (r.customer_name || "").toLowerCase().includes(q) ||
-      (r.despatched_by || "").toLowerCase().includes(q) ||
-      (r.carrier || "").toLowerCase().includes(q)
-    );
-  }
-  if (dnState.workOrder) rows = rows.filter(r => r.job_number === dnState.workOrder);
-  if (dnState.customer) rows = rows.filter(r => r.customer_name === dnState.customer);
-  if (dnState.despatchedBy) rows = rows.filter(r => (r.despatched_by || "") === dnState.despatchedBy);
-  if (dnState.status) rows = rows.filter(r => r.status === dnState.status);
-  if (dnState.contractCode) rows = rows.filter(r => (woRefForJobNumber(r.job_number)?.contract_code || "") === dnState.contractCode);
+  const params = new URLSearchParams();
+  params.set("page", dnState.page);
+  params.set("limit", PAGE_SIZE);
+  if (dnState.search) params.set("q", dnState.search);
+  if (dnState.workOrder) params.set("job", dnState.workOrder);
+  if (dnState.customer) params.set("customer", dnState.customer);
+  if (dnState.despatchedBy) params.set("despatched_by", dnState.despatchedBy);
+  if (dnState.status) params.set("status", dnState.status);
+  if (dnState.contractCode) params.set("contract_code", dnState.contractCode);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const [res, sm] = await Promise.all([
+    api("/api/despatch-notes?" + params.toString()),
+    loadScreenSummary(),
+  ]);
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
-  const despatchedByOptions = [...new Set(allRows.map(r => r.despatched_by).filter(Boolean))].sort();
+  const despatchedByOptions = res.despatched_by_names || [...new Set(rows.map(r => r.despatched_by).filter(Boolean))].sort();
   const statusOptions = ["Draft", "Despatched", "Cancelled"];
   const codeOptions = [...new Set((state.ref.works_orders || []).map(w => w.contract_code).filter(Boolean))].sort();
 
@@ -2138,7 +2290,7 @@ async function renderDespatchNotes() {
       </div>
       ${canWrite("despatch_notes") ? `<button class="btn" id="dn-new">+ New Despatch Note</button>` : ""}
     </div>
-    <div class="hint">Goods despatched to customers against a Works Order. · ${rows.length.toLocaleString()} record${rows.length === 1 ? "" : "s"}</div>
+    <div class="hint">Goods despatched to customers against a Works Order. · ${total.toLocaleString()} record${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>Despatch No.</th><th>Works Order</th><th>Customer</th><th>Despatch Date</th><th>Carrier</th><th>Despatched By</th><th>Status</th><th></th></tr></thead>
       <tbody>
@@ -2155,7 +2307,7 @@ async function renderDespatchNotes() {
               <a class="btn small secondary" href="/api/despatch-notes/${r.despatch_note_id}/pdf?preview=1" target="_blank" rel="noopener" title="Preview the Despatch Note PDF in a new tab">Preview</a>
               <a class="btn small secondary" href="/api/despatch-notes/${r.despatch_note_id}/pdf" title="Download Despatch Note PDF">PDF</a>
               ${r.signature_filename
-                ? `<a class="btn small secondary" href="/api/despatch-notes/${r.despatch_note_id}/signature" target="_blank" rel="noopener" title="Signed by ${esc(r.signature_name || "")} on ${fmtDate(r.signature_date)}">Signed &#10003;</a>`
+                ? `<a class="btn small secondary" href="/api/despatch-notes/${r.despatch_note_id}/signature" target="_blank" rel="noopener" title="Signed by ${esc(r.signature_name || "")} on ${fmtDate(r.signature_date)}">Signed ✓</a>`
                 : (r.status === "Despatched" && canWrite("despatch_notes") ? `<button class="btn small secondary" data-sign="${r.despatch_note_id}">Sign</button>` : "")}
               ${canWrite("despatch_notes") ? `<button class="btn small secondary" data-edit="${r.despatch_note_id}">Edit</button>` : ""}
               ${isAdmin() ? `<button class="btn small danger" data-del="${r.despatch_note_id}">Delete</button>` : ""}
@@ -2163,14 +2315,43 @@ async function renderDespatchNotes() {
           </tr>`).join("") : `<tr><td colspan="8"><div class="empty-state">No despatch notes raised yet.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(dnState.page, totalPages, "dn-page")}
   `;
 
-  document.getElementById("dn-search").addEventListener("input", debounce(e => { dnState.search = e.target.value; debouncedSearchRerender(e.target, renderDespatchNotes); }, 500));
-  document.getElementById("dn-wo-filter").addEventListener("change", e => { dnState.workOrder = e.target.value; renderDespatchNotes(); });
-  document.getElementById("dn-customer-filter").addEventListener("change", e => { dnState.customer = e.target.value; renderDespatchNotes(); });
-  document.getElementById("dn-despatchedby-filter").addEventListener("change", e => { dnState.despatchedBy = e.target.value; renderDespatchNotes(); });
-  document.getElementById("dn-status-filter").addEventListener("change", e => { dnState.status = e.target.value; renderDespatchNotes(); });
-  document.getElementById("dn-code-filter").addEventListener("change", e => { dnState.contractCode = e.target.value; renderDespatchNotes(); });
+  document.getElementById("dn-search").addEventListener("input", debounce(e => {
+    dnState.search = e.target.value;
+    dnState.page = 1;
+    debouncedSearchRerender(e.target, renderDespatchNotes);
+  }, 500));
+  document.getElementById("dn-wo-filter").addEventListener("change", e => {
+    dnState.workOrder = e.target.value;
+    dnState.page = 1;
+    renderDespatchNotes();
+  });
+  document.getElementById("dn-customer-filter").addEventListener("change", e => {
+    dnState.customer = e.target.value;
+    dnState.page = 1;
+    renderDespatchNotes();
+  });
+  document.getElementById("dn-despatchedby-filter").addEventListener("change", e => {
+    dnState.despatchedBy = e.target.value;
+    dnState.page = 1;
+    renderDespatchNotes();
+  });
+  document.getElementById("dn-status-filter").addEventListener("change", e => {
+    dnState.status = e.target.value;
+    dnState.page = 1;
+    renderDespatchNotes();
+  });
+  document.getElementById("dn-code-filter").addEventListener("change", e => {
+    dnState.contractCode = e.target.value;
+    dnState.page = 1;
+    renderDespatchNotes();
+  });
+  wirePager("dn-page", dnState.page, totalPages, p => {
+    dnState.page = p;
+    renderDespatchNotes();
+  });
   document.getElementById("dn-new")?.addEventListener("click", () => openDespatchNoteForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const dn = rows.find(r => String(r.despatch_note_id) === b.dataset.edit);
@@ -2820,7 +3001,7 @@ async function openAllocationsModal(item) {
    LABOUR ENTRIES
    ====================================================================== */
 let labourViewState = "entries";
-let leState = { workOrder: "", employee: "", customer: "", contractCode: "" };
+let leState = { workOrder: "", employee: "", customer: "", contractCode: "", page: 1 };
 
 async function renderLabourEntries() {
   const root = document.getElementById("view-root");
@@ -2859,17 +3040,22 @@ async function renderLabourEntries() {
     return;
   }
 
-  const allRows = await api("/api/labour-entries");
-  let rows = allRows;
-  if (leState.workOrder) rows = rows.filter(r => r.job_number === leState.workOrder);
-  if (leState.employee) rows = rows.filter(r => r.employee_name === leState.employee);
-  if (leState.customer) rows = rows.filter(r => customerNameForJobNumber(r.job_number) === leState.customer);
-  if (leState.contractCode) rows = rows.filter(r => (woRefForJobNumber(r.job_number)?.contract_code || "") === leState.contractCode);
+  leState.page = Math.max(1, leState.page || 1);
+  const params = new URLSearchParams();
+  params.set("page", leState.page);
+  params.set("limit", PAGE_SIZE);
+  if (leState.workOrder) params.set("job", leState.workOrder);
+  if (leState.employee) params.set("employee", leState.employee);
+  if (leState.customer) params.set("customer", leState.customer);
+  if (leState.contractCode) params.set("contract_code", leState.contractCode);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const res = await api("/api/labour-entries?" + params.toString());
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
-  const employeeOptions = [...new Set(allRows.map(r => r.employee_name).filter(Boolean))].sort();
+  const employeeOptions = res.employees || [...new Set(rows.map(r => r.employee_name).filter(Boolean))].sort();
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
   const codeOptions = [...new Set((state.ref.works_orders || []).map(w => w.contract_code).filter(Boolean))].sort();
 
@@ -2896,7 +3082,7 @@ async function renderLabourEntries() {
       </div>
       ${canWrite("labour_entries") ? `<button class="btn" id="le-new">+ New Booked Hours</button>` : ""}
     </div>
-    <div class="hint">Time booked against jobs. Labour cost = hours × rate, calculated automatically. · ${rows.length.toLocaleString()} entr${rows.length === 1 ? "y" : "ies"}</div>
+    <div class="hint">Time booked against jobs. Labour cost = hours × rate, calculated automatically. · ${total.toLocaleString()} entr${total === 1 ? "y" : "ies"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>Works Order</th><th>Employee</th><th>Date</th><th class="num">Hours</th><th class="num">Rate</th><th class="num">Labour Cost</th><th></th></tr></thead>
       <tbody>
@@ -2916,13 +3102,35 @@ async function renderLabourEntries() {
           </tr>`).join("") : `<tr><td colspan="7"><div class="empty-state">No booked hours found.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(leState.page, totalPages, "le-page")}
   `;
+
   document.getElementById("le-view-entries").addEventListener("click", () => { labourViewState = "entries"; renderLabourEntries(); });
   document.getElementById("le-view-comparison").addEventListener("click", () => { labourViewState = "comparison"; renderLabourEntries(); });
-  document.getElementById("le-wo-filter").addEventListener("change", e => { leState.workOrder = e.target.value; renderLabourEntries(); });
-  document.getElementById("le-employee-filter").addEventListener("change", e => { leState.employee = e.target.value; renderLabourEntries(); });
-  document.getElementById("le-customer-filter").addEventListener("change", e => { leState.customer = e.target.value; renderLabourEntries(); });
-  document.getElementById("le-code-filter").addEventListener("change", e => { leState.contractCode = e.target.value; renderLabourEntries(); });
+  document.getElementById("le-wo-filter").addEventListener("change", e => {
+    leState.workOrder = e.target.value;
+    leState.page = 1;
+    renderLabourEntries();
+  });
+  document.getElementById("le-employee-filter").addEventListener("change", e => {
+    leState.employee = e.target.value;
+    leState.page = 1;
+    renderLabourEntries();
+  });
+  document.getElementById("le-customer-filter").addEventListener("change", e => {
+    leState.customer = e.target.value;
+    leState.page = 1;
+    renderLabourEntries();
+  });
+  document.getElementById("le-code-filter").addEventListener("change", e => {
+    leState.contractCode = e.target.value;
+    leState.page = 1;
+    renderLabourEntries();
+  });
+  wirePager("le-page", leState.page, totalPages, p => {
+    leState.page = p;
+    renderLabourEntries();
+  });
   document.getElementById("le-new")?.addEventListener("click", () => openLabourForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const le = rows.find(r => String(r.labour_entry_id) === b.dataset.edit);
@@ -2991,31 +3199,28 @@ function openLabourForm(le = null) {
 /* ======================================================================
    SUPPLIER INVOICES
    ====================================================================== */
-let siState = { search: "", workOrder: "", supplier: "", status: "", customer: "", contractCode: "" };
+let siState = { search: "", workOrder: "", supplier: "", status: "", customer: "", contractCode: "", page: 1 };
 
 async function renderSupplierInvoices() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading supplier invoices…</div>`;
-  const allRows = await api("/api/supplier-invoices");
+  siState.page = Math.max(1, siState.page || 1);
 
-  let rows = allRows;
-  if (siState.search) {
-    const q = siState.search.toLowerCase();
-    rows = rows.filter(r =>
-      r.invoice_number.toLowerCase().includes(q) ||
-      r.job_number.toLowerCase().includes(q) ||
-      r.po_number.toLowerCase().includes(q) ||
-      r.supplier_name.toLowerCase().includes(q)
-    );
-  }
-  if (siState.workOrder) rows = rows.filter(r => r.job_number === siState.workOrder);
-  if (siState.supplier) rows = rows.filter(r => r.supplier_name === siState.supplier);
-  if (siState.status) rows = rows.filter(r => r.status === siState.status);
-  if (siState.customer) rows = rows.filter(r => customerNameForJobNumber(r.job_number) === siState.customer);
-  if (siState.contractCode) rows = rows.filter(r => (woRefForJobNumber(r.job_number)?.contract_code || "") === siState.contractCode);
+  const params = new URLSearchParams();
+  params.set("page", siState.page);
+  params.set("limit", PAGE_SIZE);
+  if (siState.search) params.set("q", siState.search);
+  if (siState.workOrder) params.set("job", siState.workOrder);
+  if (siState.supplier) params.set("supplier", siState.supplier);
+  if (siState.status) params.set("status", siState.status);
+  if (siState.customer) params.set("customer", siState.customer);
+  if (siState.contractCode) params.set("contract_code", siState.contractCode);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const res = await api("/api/supplier-invoices?" + params.toString());
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
   const supplierOptions = (state.ref.suppliers || []).map(s => s.supplier_name).sort();
   const statusOptions = ["Pending", "Approved", "Paid", "Disputed", "Cancelled"];
@@ -3049,7 +3254,7 @@ async function renderSupplierInvoices() {
       </div>
       ${canWrite("supplier_invoices") ? `<button class="btn" id="si-new">+ New Supplier Invoice</button>` : ""}
     </div>
-    <div class="hint">Supplier invoices, validated against Purchase Order value. · ${rows.length.toLocaleString()} invoice${rows.length === 1 ? "" : "s"}</div>
+    <div class="hint">Supplier invoices, validated against Purchase Order value. · ${total.toLocaleString()} invoice${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>Invoice #</th><th>Job</th><th>PO Number</th><th>Supplier</th><th>Date</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
       <tbody>
@@ -3070,13 +3275,43 @@ async function renderSupplierInvoices() {
           </tr>`).join("") : `<tr><td colspan="8"><div class="empty-state">No supplier invoices found.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(siState.page, totalPages, "si-page")}
   `;
-  document.getElementById("si-search").addEventListener("input", debounce(e => { siState.search = e.target.value; debouncedSearchRerender(e.target, renderSupplierInvoices); }, 500));
-  document.getElementById("si-wo-filter").addEventListener("change", e => { siState.workOrder = e.target.value; renderSupplierInvoices(); });
-  document.getElementById("si-supplier-filter").addEventListener("change", e => { siState.supplier = e.target.value; renderSupplierInvoices(); });
-  document.getElementById("si-status-filter").addEventListener("change", e => { siState.status = e.target.value; renderSupplierInvoices(); });
-  document.getElementById("si-customer-filter").addEventListener("change", e => { siState.customer = e.target.value; renderSupplierInvoices(); });
-  document.getElementById("si-code-filter").addEventListener("change", e => { siState.contractCode = e.target.value; renderSupplierInvoices(); });
+
+  document.getElementById("si-search").addEventListener("input", debounce(e => {
+    siState.search = e.target.value;
+    siState.page = 1;
+    debouncedSearchRerender(e.target, renderSupplierInvoices);
+  }, 500));
+  document.getElementById("si-wo-filter").addEventListener("change", e => {
+    siState.workOrder = e.target.value;
+    siState.page = 1;
+    renderSupplierInvoices();
+  });
+  document.getElementById("si-supplier-filter").addEventListener("change", e => {
+    siState.supplier = e.target.value;
+    siState.page = 1;
+    renderSupplierInvoices();
+  });
+  document.getElementById("si-status-filter").addEventListener("change", e => {
+    siState.status = e.target.value;
+    siState.page = 1;
+    renderSupplierInvoices();
+  });
+  document.getElementById("si-customer-filter").addEventListener("change", e => {
+    siState.customer = e.target.value;
+    siState.page = 1;
+    renderSupplierInvoices();
+  });
+  document.getElementById("si-code-filter").addEventListener("change", e => {
+    siState.contractCode = e.target.value;
+    siState.page = 1;
+    renderSupplierInvoices();
+  });
+  wirePager("si-page", siState.page, totalPages, p => {
+    siState.page = p;
+    renderSupplierInvoices();
+  });
   document.getElementById("si-new")?.addEventListener("click", () => openSupplierInvoiceForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const si = rows.find(r => String(r.supplier_invoice_id) === b.dataset.edit);
@@ -3145,25 +3380,27 @@ function openSupplierInvoiceForm(si = null) {
 /* ======================================================================
    CUSTOMER INVOICES
    ====================================================================== */
-let ciState = { search: "", workOrder: "", status: "", customer: "", contractCode: "" };
+let ciState = { search: "", workOrder: "", status: "", customer: "", contractCode: "", page: 1 };
 
 async function renderCustomerInvoices() {
   const root = document.getElementById("view-root");
   root.innerHTML = `<div class="empty-state">Loading customer invoices…</div>`;
-  const allRows = await api("/api/customer-invoices");
+  ciState.page = Math.max(1, ciState.page || 1);
 
-  let rows = allRows;
-  if (ciState.search) {
-    const q = ciState.search.toLowerCase();
-    rows = rows.filter(r => r.invoice_number.toLowerCase().includes(q) || r.job_number.toLowerCase().includes(q));
-  }
-  if (ciState.workOrder) rows = rows.filter(r => r.job_number === ciState.workOrder);
-  if (ciState.status) rows = rows.filter(r => r.status === ciState.status);
-  if (ciState.customer) rows = rows.filter(r => customerNameForJobNumber(r.job_number) === ciState.customer);
-  if (ciState.contractCode) rows = rows.filter(r => (woRefForJobNumber(r.job_number)?.contract_code || "") === ciState.contractCode);
+  const params = new URLSearchParams();
+  params.set("page", ciState.page);
+  params.set("limit", PAGE_SIZE);
+  if (ciState.search) params.set("q", ciState.search);
+  if (ciState.workOrder) params.set("job", ciState.workOrder);
+  if (ciState.status) params.set("status", ciState.status);
+  if (ciState.customer) params.set("customer", ciState.customer);
+  if (ciState.contractCode) params.set("contract_code", ciState.contractCode);
 
-  // Dropdown option lists come from the full reference/unfiltered dataset,
-  // so picking one filter never shrinks what another dropdown offers.
+  const res = await api("/api/customer-invoices?" + params.toString());
+  const rows = res.rows || [];
+  const total = res.total ?? rows.length;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
   const woOptions = (state.ref.works_orders || []).map(w => w.job_number).sort();
   const statusOptions = ["Draft", "Sent", "Paid", "Overdue", "Cancelled"];
   const customerOptions = (state.ref.customers || []).map(c => c.customer_name).sort();
@@ -3192,7 +3429,7 @@ async function renderCustomerInvoices() {
       </div>
       ${canWrite("customer_invoices") ? `<button class="btn" id="ci-new">+ New Customer Invoice</button>` : ""}
     </div>
-    <div class="hint">Customer invoices raised against Works Orders (drives Revenue). · ${rows.length.toLocaleString()} invoice${rows.length === 1 ? "" : "s"}</div>
+    <div class="hint">Customer invoices raised against Works Orders (drives Revenue). · ${total.toLocaleString()} invoice${total === 1 ? "" : "s"}</div>
     <div class="table-wrap"><table class="data-table">
       <thead><tr><th>Invoice #</th><th>Job</th><th>Date</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
       <tbody>
@@ -3211,12 +3448,38 @@ async function renderCustomerInvoices() {
           </tr>`).join("") : `<tr><td colspan="6"><div class="empty-state">No customer invoices found.</div></td></tr>`}
       </tbody>
     </table></div>
+    ${renderPager(ciState.page, totalPages, "ci-page")}
   `;
-  document.getElementById("ci-search").addEventListener("input", debounce(e => { ciState.search = e.target.value; debouncedSearchRerender(e.target, renderCustomerInvoices); }, 500));
-  document.getElementById("ci-wo-filter").addEventListener("change", e => { ciState.workOrder = e.target.value; renderCustomerInvoices(); });
-  document.getElementById("ci-status-filter").addEventListener("change", e => { ciState.status = e.target.value; renderCustomerInvoices(); });
-  document.getElementById("ci-customer-filter").addEventListener("change", e => { ciState.customer = e.target.value; renderCustomerInvoices(); });
-  document.getElementById("ci-code-filter").addEventListener("change", e => { ciState.contractCode = e.target.value; renderCustomerInvoices(); });
+
+  document.getElementById("ci-search").addEventListener("input", debounce(e => {
+    ciState.search = e.target.value;
+    ciState.page = 1;
+    debouncedSearchRerender(e.target, renderCustomerInvoices);
+  }, 500));
+  document.getElementById("ci-wo-filter").addEventListener("change", e => {
+    ciState.workOrder = e.target.value;
+    ciState.page = 1;
+    renderCustomerInvoices();
+  });
+  document.getElementById("ci-status-filter").addEventListener("change", e => {
+    ciState.status = e.target.value;
+    ciState.page = 1;
+    renderCustomerInvoices();
+  });
+  document.getElementById("ci-customer-filter").addEventListener("change", e => {
+    ciState.customer = e.target.value;
+    ciState.page = 1;
+    renderCustomerInvoices();
+  });
+  document.getElementById("ci-code-filter").addEventListener("change", e => {
+    ciState.contractCode = e.target.value;
+    ciState.page = 1;
+    renderCustomerInvoices();
+  });
+  wirePager("ci-page", ciState.page, totalPages, p => {
+    ciState.page = p;
+    renderCustomerInvoices();
+  });
   document.getElementById("ci-new")?.addEventListener("click", () => openCustomerInvoiceForm());
   root.querySelectorAll("[data-edit]").forEach(b => b.addEventListener("click", () => {
     const ci = rows.find(r => String(r.customer_invoice_id) === b.dataset.edit);

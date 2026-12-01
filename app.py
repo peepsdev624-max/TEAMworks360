@@ -2419,54 +2419,106 @@ def list_works_orders():
     db = get_db()
     q = request.args.get("q", "").strip()
     status = request.args.get("status", "").strip()
-    due_month = request.args.get("due_month", "").strip()  # YYYY-MM, matches the Dashboard's due_month_keys
+    due_month = request.args.get("due_month", "").strip()
     location = request.args.get("location", "").strip()
     contract_code = request.args.get("contract_code", "").strip()
+    customer = request.args.get("customer", "").strip()
+    owner = request.args.get("owner", "").strip()
+    value_from = request.args.get("value_from", "").strip()
+    value_to = request.args.get("value_to", "").strip()
     late_only = request.args.get("late", "").strip() == "1"
-    end_year = request.args.get("end_year", "").strip()   # YYYY, used by the Completed year to date panel
-    sql = f"""SELECT wo.*, c.customer_name FROM works_orders wo
-              JOIN customers c ON c.customer_id = wo.customer_id WHERE {PLACEHOLDER_JOB_SQL}"""
+    end_year = request.args.get("end_year", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+    sort_key = request.args.get("sort_key", "job_number").strip()
+    sort_dir = "ASC" if request.args.get("sort_dir", "-1").strip() == "1" else "DESC"
+
+    where_sql = f"WHERE {PLACEHOLDER_JOB_SQL}"
     params = []
     if q:
-        sql += " AND (wo.job_number LIKE ? OR wo.job_name LIKE ? OR c.customer_name LIKE ? OR wo.project_manager LIKE ? OR wo.customer_po LIKE ?)"
+        where_sql += " AND (wo.job_number LIKE ? OR wo.job_name LIKE ? OR c.customer_name LIKE ? OR wo.project_manager LIKE ? OR wo.customer_po LIKE ?)"
         params += [f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%", f"%{q}%"]
     if location:
-        sql += " AND wo.location = ?"
+        where_sql += " AND wo.location = ?"
         params.append(location)
     if contract_code:
-        sql += " AND wo.contract_code = ?"
+        where_sql += " AND wo.contract_code = ?"
         params.append(contract_code)
+    if customer:
+        where_sql += " AND c.customer_name = ?"
+        params.append(customer)
+    if owner:
+        where_sql += " AND wo.project_manager = ?"
+        params.append(owner)
+    if value_from != "":
+        try:
+            where_sql += " AND COALESCE(wo.contract_value, 0) >= ?"
+            params.append(float(value_from))
+        except ValueError:
+            pass
+    if value_to != "":
+        try:
+            where_sql += " AND COALESCE(wo.contract_value, 0) <= ?"
+            params.append(float(value_to))
+        except ValueError:
+            pass
     if end_year:
-        sql += " AND substr(wo.end_date, 1, 4) = ?"
+        where_sql += " AND substr(wo.end_date, 1, 4) = ?"
         params.append(end_year)
     if late_only:
-        # Same definition as the Dashboard's Late Works Orders panel: live
-        # (Open / In Progress) with an End Date before today.
-        sql += (" AND wo.status IN ('Open', 'In Progress') AND wo.end_date IS NOT NULL"
-                " AND wo.end_date != '' AND substr(wo.end_date, 1, 10) < ?")
+        where_sql += (" AND wo.status IN ('Open', 'In Progress') AND wo.end_date IS NOT NULL"
+                      " AND wo.end_date != '' AND substr(wo.end_date, 1, 10) < ?")
         params.append(date.today().isoformat())
     if due_month:
-        # Same "year and month of End Date" match the Dashboard's own Due
-        # cards use - substr rather than a date function, since end_date
-        # is plain TEXT and this needs to match however it's actually
-        # stored, not assume a fully-valid SQLite date string.
-        sql += " AND substr(wo.end_date, 1, 7) = ?"
+        where_sql += " AND substr(wo.end_date, 1, 7) = ?"
         params.append(due_month)
     if status == "Active":
-        # Not a real status value in its own right - a shorthand for the
-        # same "Open or In Progress" grouping the Dashboard's Active
-        # Jobs/Live Works Orders figures already use (see active_statuses
-        # in get_dashboard), so clicking through from there lands on
-        # exactly the same set of jobs the number represented.
-        sql += " AND wo.status IN ('Open', 'In Progress')"
+        where_sql += " AND wo.status IN ('Open', 'In Progress')"
     elif status:
-        sql += " AND wo.status = ?"
+        where_sql += " AND wo.status = ?"
         params.append(status)
-    sql += " ORDER BY wo.created_date DESC"
-    rows = globals.query_db(db, sql, params, one=False)
-    # Highest job number at the top (TM-9596 above TM-9595).
+
+    # SQL ORDER BY mapping for database columns so LIMIT/OFFSET returns exact pages
+    sql_sort_cols = {
+        "job_number": f"wo.works_order_id {sort_dir}",
+        "job_name": f"wo.job_name {sort_dir}, wo.works_order_id DESC",
+        "customer_name": f"c.customer_name {sort_dir}, wo.works_order_id DESC",
+        "contract_code": f"wo.contract_code {sort_dir}, wo.works_order_id DESC",
+        "customer_po": f"wo.customer_po {sort_dir}, wo.works_order_id DESC",
+        "project_manager": f"wo.project_manager {sort_dir}, wo.works_order_id DESC",
+        "contract_value": f"COALESCE(wo.contract_value, 0) {sort_dir}, wo.works_order_id DESC",
+        "status": f"wo.status {sort_dir}, wo.works_order_id DESC",
+        "review_status": f"wo.review_status {sort_dir}, wo.works_order_id DESC",
+    }
+
+    if limit and limit > 0 and sort_key in sql_sort_cols:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt FROM works_orders wo
+                JOIN customers c ON c.customer_id = wo.customer_id {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT wo.*, c.customer_name FROM works_orders wo
+                JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY {sql_sort_cols[sort_key]}
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+        result = load_all_jobs_with_metrics(db, rows=rows)
+        return jsonify({"rows": result, "total": total, "page": page, "limit": limit})
+
+    # Full un-paginated path (used when sorting by computed financial columns like
+    # Profit / Margin %, filtering by Actual Cost, or when limit is omitted)
+    rows = globals.query_db(db,
+        f"""SELECT wo.*, c.customer_name FROM works_orders wo
+            JOIN customers c ON c.customer_id = wo.customer_id {where_sql}
+            ORDER BY wo.created_date DESC""",
+        tuple(params), one=False,)
     rows = sorted(rows, key=lambda r: number_sort_key(r["job_number"]), reverse=True)
     result = load_all_jobs_with_metrics(db, rows=rows)
+    if limit and limit > 0:
+        return jsonify({"rows": result, "total": len(result), "page": page, "limit": limit})
     return jsonify(result)
 
 
@@ -2951,28 +3003,131 @@ def save_purchase_order_lines(db, pid, lines):
 @login_required
 def list_purchase_orders():
     db = get_db()
-    rows = globals.query_db(db,
-        """SELECT po.*, s.supplier_name, wo.job_number, wo.job_name, sta.label AS ship_to_label,
-                  COALESCE((SELECT SUM(invoice_amount) FROM supplier_invoices si
-                            WHERE si.purchase_order_id = po.purchase_order_id AND si.status != 'Cancelled'), 0) AS invoiced_total
-           FROM purchase_orders po
-           JOIN suppliers s ON s.supplier_id = po.supplier_id
-           LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
-           LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = po.ship_to_id
-           ORDER BY po.order_date DESC""", one=False
-    )
+    q_search = request.args.get("q", "").strip()
+    status = request.args.get("status", "").strip()
+    supplier = request.args.get("supplier", "").strip()
+    job = request.args.get("job", "").strip()
+    raised_by = request.args.get("raised_by", "").strip()
+    history = request.args.get("history", "").strip()
+    customer = request.args.get("customer", "").strip()
+    contract_code = request.args.get("contract_code", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
 
-    # Fetch ALL purchase order lines in ONE query instead of one per PO
-    all_lines = globals.query_db(db,
-        "SELECT * FROM purchase_order_lines ORDER BY purchase_order_id, line_id", one=False)
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(po.po_number LIKE ? OR po.description LIKE ? OR s.supplier_name LIKE ? OR wo.job_number LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like, like])
+    if status:
+        where_clauses.append("po.status = ?")
+        params.append(status)
+    if supplier:
+        where_clauses.append("s.supplier_name = ?")
+        params.append(supplier)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if history == "live":
+        where_clauses.append("po.is_historic = 0")
+    elif history == "historic":
+        where_clauses.append("po.is_historic = 1")
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if contract_code:
+        where_clauses.append("wo.contract_code = ?")
+        params.append(contract_code)
+    if raised_by == "__other__":
+        staff_rows = globals.query_db(db,
+            "SELECT DISTINCT full_name FROM users WHERE COALESCE(full_name,'') != ''",
+            one=False,)
+        staff = [r["full_name"] for r in staff_rows]
+        if staff:
+            ph = ",".join("?" for _ in staff)
+            where_clauses.append(f"COALESCE(po.raised_by,'') != '' AND po.raised_by NOT IN ({ph})")
+            params.extend(staff)
+        else:
+            where_clauses.append("COALESCE(po.raised_by,'') != ''")
+    elif raised_by:
+        where_clauses.append("po.raised_by = ?")
+        params.append(raised_by)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM purchase_orders po
+                JOIN suppliers s ON s.supplier_id = po.supplier_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT po.*, s.supplier_name, wo.job_number, wo.job_name, sta.label AS ship_to_label,
+                       COALESCE((SELECT SUM(invoice_amount) FROM supplier_invoices si
+                                 WHERE si.purchase_order_id = po.purchase_order_id AND si.status != 'Cancelled'), 0) AS invoiced_total
+                FROM purchase_orders po
+                JOIN suppliers s ON s.supplier_id = po.supplier_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = po.ship_to_id
+                {where_sql}
+                ORDER BY po.purchase_order_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+    else:
+        rows = globals.query_db(db,
+            f"""SELECT po.*, s.supplier_name, wo.job_number, wo.job_name, sta.label AS ship_to_label,
+                       COALESCE((SELECT SUM(invoice_amount) FROM supplier_invoices si
+                                 WHERE si.purchase_order_id = po.purchase_order_id AND si.status != 'Cancelled'), 0) AS invoiced_total
+                FROM purchase_orders po
+                JOIN suppliers s ON s.supplier_id = po.supplier_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = po.ship_to_id
+                {where_sql}
+                ORDER BY po.order_date DESC""",
+            tuple(params), one=False,)
+        rows = sorted(rows, key=lambda r: (number_sort_key(r["po_number"]), r["purchase_order_id"]), reverse=True)
+        total = len(rows)
+
     lines_by_po = {}
-    for ln in all_lines:
-        lines_by_po.setdefault(ln["purchase_order_id"], []).append(ln)
+    po_ids = [r["purchase_order_id"] for r in rows]
+    if po_ids:
+        if len(po_ids) <= 500:
+            ph = ",".join("?" for _ in po_ids)
+            all_lines = globals.query_db(db,
+                f"SELECT * FROM purchase_order_lines WHERE purchase_order_id IN ({ph}) ORDER BY purchase_order_id, line_id",
+                tuple(po_ids), one=False,)
+        else:
+            all_lines = globals.query_db(db,
+                "SELECT * FROM purchase_order_lines ORDER BY purchase_order_id, line_id",
+                one=False,)
+        for ln in all_lines:
+            lines_by_po.setdefault(ln["purchase_order_id"], []).append(ln)
 
-    # Highest PO number at the top (PO-3302 above PO-3301).
-    rows = sorted(rows, key=lambda r: (number_sort_key(r["po_number"]), r["purchase_order_id"]), reverse=True)
     for r in rows:
         r["lines"] = lines_by_po.get(r["purchase_order_id"], [])
+
+    if limit and limit > 0:
+        rb_rows = globals.query_db(db,
+            "SELECT DISTINCT raised_by FROM purchase_orders WHERE COALESCE(raised_by,'') != '' ORDER BY 1",
+            one=False,)
+        raised_by_names = [r["raised_by"] for r in rb_rows if r["raised_by"]]
+        return jsonify({
+            "rows": rows,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "raised_by_names": raised_by_names,
+        })
     return jsonify(rows)
 
 
@@ -3200,17 +3355,88 @@ def save_goods_in_documents(db, goods_in_id, files):
 @login_required
 def list_goods_in():
     db = get_db()
+    q_search = request.args.get("q", "").strip()
+    supplier = request.args.get("supplier", "").strip()
+    job = request.args.get("job", "").strip()
+    received_by = request.args.get("received_by", "").strip()
+    customer = request.args.get("customer", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(po.po_number LIKE ? OR wo.job_number LIKE ? OR s.supplier_name LIKE ? OR gi.received_by LIKE ? OR gi.comment LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like, like, like])
+    if supplier:
+        where_clauses.append("s.supplier_name = ?")
+        params.append(supplier)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if received_by:
+        where_clauses.append("gi.received_by = ?")
+        params.append(received_by)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM goods_in gi
+                JOIN purchase_orders po ON po.purchase_order_id = gi.purchase_order_id
+                JOIN suppliers s ON s.supplier_id = po.supplier_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT gi.*, po.po_number, po.description AS po_description, s.supplier_name,
+                       wo.job_number, sta.label AS ship_to_label,
+                       (SELECT COUNT(*) FROM goods_in_documents d WHERE d.goods_in_id = gi.goods_in_id) AS document_count
+                FROM goods_in gi
+                JOIN purchase_orders po ON po.purchase_order_id = gi.purchase_order_id
+                JOIN suppliers s ON s.supplier_id = po.supplier_id
+                LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = gi.ship_to_id
+                {where_sql}
+                ORDER BY gi.received_date DESC, gi.goods_in_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+        rb_rows = globals.query_db(db,
+            "SELECT DISTINCT received_by FROM goods_in WHERE COALESCE(received_by,'') != '' ORDER BY 1",
+            one=False,)
+        received_by_names = [r["received_by"] for r in rb_rows if r["received_by"]]
+        return jsonify({
+            "rows": rows,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "received_by_names": received_by_names,
+        })
+
     rows = globals.query_db(db,
-        """SELECT gi.*, po.po_number, po.description AS po_description, s.supplier_name,
-                  wo.job_number, sta.label AS ship_to_label,
-                  (SELECT COUNT(*) FROM goods_in_documents d WHERE d.goods_in_id = gi.goods_in_id) AS document_count
-           FROM goods_in gi
-           JOIN purchase_orders po ON po.purchase_order_id = gi.purchase_order_id
-           JOIN suppliers s ON s.supplier_id = po.supplier_id
-           LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
-           LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = gi.ship_to_id
-           ORDER BY gi.received_date DESC, gi.goods_in_id DESC""", one=False
-    )
+        f"""SELECT gi.*, po.po_number, po.description AS po_description, s.supplier_name,
+                   wo.job_number, sta.label AS ship_to_label,
+                   (SELECT COUNT(*) FROM goods_in_documents d WHERE d.goods_in_id = gi.goods_in_id) AS document_count
+            FROM goods_in gi
+            JOIN purchase_orders po ON po.purchase_order_id = gi.purchase_order_id
+            JOIN suppliers s ON s.supplier_id = po.supplier_id
+            LEFT JOIN works_orders wo ON wo.works_order_id = po.works_order_id
+            LEFT JOIN customers c ON c.customer_id = wo.customer_id
+            LEFT JOIN ship_to_addresses sta ON sta.ship_to_id = gi.ship_to_id
+            {where_sql}
+            ORDER BY gi.received_date DESC, gi.goods_in_id DESC""",
+        tuple(params), one=False,)
     return jsonify(rows)
 
 
@@ -3423,23 +3649,101 @@ MAX_SIGNATURE_BYTES = 2 * 1024 * 1024
 @login_required
 def list_despatch_notes():
     db = get_db()
-    result = globals.query_db(db,
-        """SELECT dn.*, wo.job_number, wo.job_name, c.customer_name
-           FROM despatch_notes dn
-           JOIN works_orders wo ON wo.works_order_id = dn.works_order_id
-           JOIN customers c ON c.customer_id = wo.customer_id
-           ORDER BY dn.despatch_date DESC, dn.despatch_note_id DESC""", one=False
-    )
+    q_search = request.args.get("q", "").strip()
+    status = request.args.get("status", "").strip()
+    customer = request.args.get("customer", "").strip()
+    job = request.args.get("job", "").strip()
+    despatched_by = request.args.get("despatched_by", "").strip()
+    contract_code = request.args.get("contract_code", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
 
-    # Fetch ALL despatch note lines in ONE query instead of one per note
-    all_lines = globals.query_db(db,
-        "SELECT * FROM despatch_note_lines ORDER BY despatch_note_id, line_id", one=False)
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(dn.despatch_number LIKE ? OR wo.job_number LIKE ? OR c.customer_name LIKE ? OR dn.despatched_by LIKE ? OR dn.carrier LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like, like, like])
+    if status:
+        where_clauses.append("dn.status = ?")
+        params.append(status)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if despatched_by:
+        where_clauses.append("dn.despatched_by = ?")
+        params.append(despatched_by)
+    if contract_code:
+        where_clauses.append("wo.contract_code = ?")
+        params.append(contract_code)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM despatch_notes dn
+                JOIN works_orders wo ON wo.works_order_id = dn.works_order_id
+                JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        result = globals.query_db(db,
+            f"""SELECT dn.*, wo.job_number, wo.job_name, c.customer_name
+                FROM despatch_notes dn
+                JOIN works_orders wo ON wo.works_order_id = dn.works_order_id
+                JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY dn.despatch_date DESC, dn.despatch_note_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+    else:
+        result = globals.query_db(db,
+            f"""SELECT dn.*, wo.job_number, wo.job_name, c.customer_name
+                FROM despatch_notes dn
+                JOIN works_orders wo ON wo.works_order_id = dn.works_order_id
+                JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY dn.despatch_date DESC, dn.despatch_note_id DESC""",
+            tuple(params), one=False,)
+        total = len(result)
+
     lines_by_dn = {}
-    for ln in all_lines:
-        lines_by_dn.setdefault(ln["despatch_note_id"], []).append(ln)
+    dn_ids = [r["despatch_note_id"] for r in result]
+    if dn_ids:
+        if len(dn_ids) <= 500:
+            ph = ",".join("?" for _ in dn_ids)
+            all_lines = globals.query_db(db,
+                f"SELECT * FROM despatch_note_lines WHERE despatch_note_id IN ({ph}) ORDER BY despatch_note_id, line_id",
+                tuple(dn_ids), one=False,)
+        else:
+            all_lines = globals.query_db(db,
+                "SELECT * FROM despatch_note_lines ORDER BY despatch_note_id, line_id",
+                one=False,)
+        for ln in all_lines:
+            lines_by_dn.setdefault(ln["despatch_note_id"], []).append(ln)
 
     for r in result:
         r["lines"] = lines_by_dn.get(r["despatch_note_id"], [])
+
+    if limit and limit > 0:
+        db_rows = globals.query_db(db,
+            "SELECT DISTINCT despatched_by FROM despatch_notes WHERE COALESCE(despatched_by,'') != '' ORDER BY 1",
+            one=False,)
+        despatched_by_names = [r["despatched_by"] for r in db_rows if r["despatched_by"]]
+        return jsonify({
+            "rows": result,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "despatched_by_names": despatched_by_names,
+        })
     return jsonify(result)
 
 
@@ -3942,14 +4246,81 @@ def list_stock_movements():
 @login_required
 def list_supplier_invoices():
     db = get_db()
-    rows = globals.query_db(db, 
-        """SELECT si.*, s.supplier_name, wo.job_number, po.po_number, po.po_value
-           FROM supplier_invoices si
-           JOIN suppliers s ON s.supplier_id = si.supplier_id
-           JOIN works_orders wo ON wo.works_order_id = si.works_order_id
-           JOIN purchase_orders po ON po.purchase_order_id = si.purchase_order_id
-           ORDER BY si.invoice_date DESC""", one=False
-    )
+    q_search = request.args.get("q", "").strip()
+    status = request.args.get("status", "").strip()
+    supplier = request.args.get("supplier", "").strip()
+    job = request.args.get("job", "").strip()
+    customer = request.args.get("customer", "").strip()
+    contract_code = request.args.get("contract_code", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(si.invoice_number LIKE ? OR s.supplier_name LIKE ? OR wo.job_number LIKE ? OR po.po_number LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like, like])
+    if status:
+        where_clauses.append("si.status = ?")
+        params.append(status)
+    if supplier:
+        where_clauses.append("s.supplier_name = ?")
+        params.append(supplier)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if contract_code:
+        where_clauses.append("wo.contract_code = ?")
+        params.append(contract_code)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM supplier_invoices si
+                JOIN suppliers s ON s.supplier_id = si.supplier_id
+                JOIN works_orders wo ON wo.works_order_id = si.works_order_id
+                JOIN purchase_orders po ON po.purchase_order_id = si.purchase_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params),one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT si.*, s.supplier_name, wo.job_number, po.po_number, po.po_value
+                FROM supplier_invoices si
+                JOIN suppliers s ON s.supplier_id = si.supplier_id
+                JOIN works_orders wo ON wo.works_order_id = si.works_order_id
+                JOIN purchase_orders po ON po.purchase_order_id = si.purchase_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY si.invoice_date DESC, si.supplier_invoice_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+        return jsonify({
+            "rows": rows_to_list(rows),
+            "total": total,
+            "page": page,
+            "limit": limit,
+        })
+
+    rows = globals.query_db(db,
+        f"""SELECT si.*, s.supplier_name, wo.job_number, po.po_number, po.po_value
+            FROM supplier_invoices si
+            JOIN suppliers s ON s.supplier_id = si.supplier_id
+            JOIN works_orders wo ON wo.works_order_id = si.works_order_id
+            JOIN purchase_orders po ON po.purchase_order_id = si.purchase_order_id
+            LEFT JOIN customers c ON c.customer_id = wo.customer_id
+            {where_sql}
+            ORDER BY si.invoice_date DESC, si.supplier_invoice_id DESC""",
+        tuple(params), one=False,)
     return jsonify(rows_to_list(rows))
 
 
@@ -4013,11 +4384,76 @@ def delete_supplier_invoice(iid):
 @login_required
 def list_labour_entries():
     db = get_db()
-    rows = globals.query_db(db, 
-        """SELECT le.*, wo.job_number FROM labour_entries le
-           JOIN works_orders wo ON wo.works_order_id = le.works_order_id
-           ORDER BY le.work_date DESC""", one=False
-    )
+    q_search = request.args.get("q", "").strip()
+    employee = request.args.get("employee", "").strip()
+    job = request.args.get("job", "").strip()
+    customer = request.args.get("customer", "").strip()
+    contract_code = request.args.get("contract_code", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append(
+            "(le.employee_name LIKE ? OR wo.job_number LIKE ? OR le.task_description LIKE ?)"
+        )
+        like = f"%{q_search}%"
+        params.extend([like, like, like])
+    if employee:
+        where_clauses.append("le.employee_name = ?")
+        params.append(employee)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if contract_code:
+        where_clauses.append("wo.contract_code = ?")
+        params.append(contract_code)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM labour_entries le
+                JOIN works_orders wo ON wo.works_order_id = le.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT le.*, wo.job_number
+                FROM labour_entries le
+                JOIN works_orders wo ON wo.works_order_id = le.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY le.work_date DESC, le.labour_entry_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+        emp_rows = globals.query_db(db,
+            "SELECT DISTINCT employee_name FROM labour_entries WHERE COALESCE(employee_name,'') != '' ORDER BY 1",
+            one=False,)
+        employees = [r["employee_name"] for r in emp_rows if r["employee_name"]]
+        return jsonify({
+            "rows": rows_to_list(rows),
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "employees": employees,
+        })
+
+    rows = globals.query_db(db,
+        f"""SELECT le.*, wo.job_number
+            FROM labour_entries le
+            JOIN works_orders wo ON wo.works_order_id = le.works_order_id
+            LEFT JOIN customers c ON c.customer_id = wo.customer_id
+            {where_sql}
+            ORDER BY le.work_date DESC, le.labour_entry_id DESC""",
+        tuple(params), one=False,)
     return jsonify(rows_to_list(rows))
 
 
@@ -4125,11 +4561,69 @@ def delete_labour_entry(lid):
 @login_required
 def list_customer_invoices():
     db = get_db()
-    rows = globals.query_db(db, 
-        """SELECT ci.*, wo.job_number FROM customer_invoices ci
-           JOIN works_orders wo ON wo.works_order_id = ci.works_order_id
-           ORDER BY ci.invoice_date DESC""", one=False
-    )
+    q_search = request.args.get("q", "").strip()
+    status = request.args.get("status", "").strip()
+    customer = request.args.get("customer", "").strip()
+    job = request.args.get("job", "").strip()
+    contract_code = request.args.get("contract_code", "").strip()
+    limit = safe_int(request.args.get("limit"))
+    page = max(1, safe_int(request.args.get("page"), 1) or 1)
+
+    where_clauses = []
+    params = []
+    if q_search:
+        where_clauses.append("(ci.invoice_number LIKE ? OR wo.job_number LIKE ?)")
+        like = f"%{q_search}%"
+        params.extend([like, like])
+    if status:
+        where_clauses.append("ci.status = ?")
+        params.append(status)
+    if customer:
+        where_clauses.append("c.customer_name = ?")
+        params.append(customer)
+    if job:
+        where_clauses.append("wo.job_number = ?")
+        params.append(job)
+    if contract_code:
+        where_clauses.append("wo.contract_code = ?")
+        params.append(contract_code)
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
+    if limit and limit > 0:
+        count_row = globals.query_db(db,
+            f"""SELECT COUNT(*) AS cnt
+                FROM customer_invoices ci
+                JOIN works_orders wo ON wo.works_order_id = ci.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}""",
+            tuple(params), one=True,)
+        total = count_row["cnt"] if count_row else 0
+        offset = (page - 1) * limit
+        rows = globals.query_db(db,
+            f"""SELECT ci.*, wo.job_number
+                FROM customer_invoices ci
+                JOIN works_orders wo ON wo.works_order_id = ci.works_order_id
+                LEFT JOIN customers c ON c.customer_id = wo.customer_id
+                {where_sql}
+                ORDER BY ci.invoice_date DESC, ci.customer_invoice_id DESC
+                LIMIT ? OFFSET ?""",
+            tuple(params) + (limit, offset), one=False,)
+        return jsonify({
+            "rows": rows_to_list(rows),
+            "total": total,
+            "page": page,
+            "limit": limit,
+        })
+
+    rows = globals.query_db(db,
+        f"""SELECT ci.*, wo.job_number
+            FROM customer_invoices ci
+            JOIN works_orders wo ON wo.works_order_id = ci.works_order_id
+            LEFT JOIN customers c ON c.customer_id = wo.customer_id
+            {where_sql}
+            ORDER BY ci.invoice_date DESC, ci.customer_invoice_id DESC""",
+        tuple(params), one=False,)
     return jsonify(rows_to_list(rows))
 
 
