@@ -4479,7 +4479,7 @@ def labour_comparison():
            JOIN quote_labour_lines qll ON qll.quote_id = q.quote_id
            GROUP BY wo.works_order_id""", one=False
     )
-    booked = globals.query_db(
+    booked = globals.query_db(db,
         """SELECT wo.works_order_id, wo.job_number, wo.job_name,
                   COALESCE(SUM(le.hours_worked), 0) AS booked_hours,
                   COALESCE(SUM(le.labour_cost), 0) AS booked_cost
